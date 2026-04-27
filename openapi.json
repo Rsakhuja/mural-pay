@@ -1,0 +1,651 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Mural Pay Marketplace API",
+    "version": "1.0.0",
+    "description": "Backend for a marketplace where customers pay in USDC on Polygon and the merchant automatically receives Colombian Pesos (COP) via Mural Pay. Includes customer-facing order flows, a merchant dashboard, and a Mural Pay webhook receiver."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:3000",
+      "description": "Local development server"
+    }
+  ],
+  "tags": [
+    { "name": "Health", "description": "Server liveness check" },
+    { "name": "Products", "description": "Product catalog (customer-facing)" },
+    { "name": "Orders", "description": "Order creation and status polling (customer-facing)" },
+    { "name": "Merchant – Orders", "description": "Order management for the merchant dashboard" },
+    { "name": "Merchant – Withdrawals", "description": "COP withdrawal tracking for the merchant dashboard" },
+    { "name": "Webhooks", "description": "Inbound event receiver for Mural Pay" }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Health check",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "Server is running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": { "type": "string", "example": "ok" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/products": {
+      "get": {
+        "tags": ["Products"],
+        "summary": "List all products",
+        "operationId": "listProducts",
+        "description": "Returns the full product catalog ordered by name.",
+        "responses": {
+          "200": {
+            "description": "Product catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/Product" }
+                }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/products/{id}": {
+      "get": {
+        "tags": ["Products"],
+        "summary": "Get a single product",
+        "operationId": "getProduct",
+        "parameters": [
+          { "$ref": "#/components/parameters/ResourceId" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Product detail",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Product" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/orders": {
+      "post": {
+        "tags": ["Orders"],
+        "summary": "Create an order",
+        "operationId": "createOrder",
+        "description": "Creates a new order and returns the exact USDC amount the customer must send plus the merchant wallet address. The `chargedAmount` may differ from the cart total by up to $0.99 to make it unique across concurrent orders (see payment matching strategy in README).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateOrderRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Order created successfully",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CreateOrderResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request body or no available unique amount slot",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" },
+                "examples": {
+                  "invalidItems": {
+                    "summary": "Missing or empty items array",
+                    "value": { "error": "items must be a non-empty array" }
+                  },
+                  "invalidItem": {
+                    "summary": "Item missing productId or quantity",
+                    "value": { "error": "Each item must have a productId and quantity >= 1" }
+                  },
+                  "slotExhausted": {
+                    "summary": "All 100 cent-offset slots taken for this base total",
+                    "value": { "error": "No unique amount available for this order total. Try again later." }
+                  }
+                }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/orders/{id}": {
+      "get": {
+        "tags": ["Orders"],
+        "summary": "Get order status",
+        "operationId": "getOrder",
+        "description": "Returns the current status of an order along with payment and withdrawal info. Poll this endpoint on the customer payment confirmation screen.",
+        "parameters": [
+          { "$ref": "#/components/parameters/ResourceId" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order detail",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrderStatusResponse" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/merchant/orders": {
+      "get": {
+        "tags": ["Merchant – Orders"],
+        "summary": "List all orders (merchant view)",
+        "operationId": "merchantListOrders",
+        "description": "Paginated list of all orders with payment and withdrawal summary. Intended for the merchant dashboard.",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Filter by order status",
+            "schema": { "$ref": "#/components/schemas/OrderStatus" }
+          },
+          { "$ref": "#/components/parameters/Page" },
+          { "$ref": "#/components/parameters/Limit" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated order list",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MerchantOrderListResponse" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/merchant/orders/{id}": {
+      "get": {
+        "tags": ["Merchant – Orders"],
+        "summary": "Get order detail (merchant view)",
+        "operationId": "merchantGetOrder",
+        "description": "Full order detail including Mural transaction ID and payout ID.",
+        "parameters": [
+          { "$ref": "#/components/parameters/ResourceId" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full order detail",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MerchantOrderDetailResponse" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/merchant/withdrawals": {
+      "get": {
+        "tags": ["Merchant – Withdrawals"],
+        "summary": "List all withdrawals",
+        "operationId": "merchantListWithdrawals",
+        "description": "Paginated list of all COP withdrawal records.",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Filter by withdrawal status",
+            "schema": { "$ref": "#/components/schemas/WithdrawalStatus" }
+          },
+          { "$ref": "#/components/parameters/Page" },
+          { "$ref": "#/components/parameters/Limit" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated withdrawal list",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WithdrawalListResponse" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/merchant/withdrawals/{id}": {
+      "get": {
+        "tags": ["Merchant – Withdrawals"],
+        "summary": "Get withdrawal detail (live status)",
+        "operationId": "merchantGetWithdrawal",
+        "description": "Returns a single withdrawal. Before responding, the backend calls the Mural payout API to refresh the status, so the response always reflects the latest state.",
+        "parameters": [
+          { "$ref": "#/components/parameters/ResourceId" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Withdrawal detail with live status",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WithdrawalDetailResponse" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/webhooks/mural": {
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "Mural Pay webhook receiver",
+        "operationId": "muralWebhook",
+        "description": "Receives `mural_account_balance_activity` events from Mural Pay. When the payload type is `account_credited` and the token is USDC, the deposit is matched to a pending order and the withdrawal pipeline is triggered automatically. Always responds 200 immediately so Mural does not retry.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/MuralWebhookEvent" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Event received (processing continues asynchronously)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "received": { "type": "boolean", "example": true }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or malformed event body",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "ResourceId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" },
+        "description": "Resource ID (cuid)"
+      },
+      "Page": {
+        "name": "page",
+        "in": "query",
+        "description": "Page number (1-based)",
+        "schema": { "type": "integer", "minimum": 1, "default": 1 }
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "description": "Items per page",
+        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+      }
+    },
+    "responses": {
+      "NotFound": {
+        "description": "Resource not found",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" },
+            "example": { "error": "Order not found" }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Unexpected server error",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string", "description": "Human-readable error message" }
+        }
+      },
+      "Pagination": {
+        "type": "object",
+        "properties": {
+          "total": { "type": "integer", "description": "Total matching records" },
+          "page":  { "type": "integer", "description": "Current page" },
+          "limit": { "type": "integer", "description": "Items per page" },
+          "pages": { "type": "integer", "description": "Total pages" }
+        }
+      },
+      "OrderStatus": {
+        "type": "string",
+        "enum": [
+          "PENDING_PAYMENT",
+          "PAYMENT_RECEIVED",
+          "WITHDRAWAL_INITIATED",
+          "WITHDRAWAL_COMPLETED",
+          "FAILED"
+        ],
+        "description": "Order lifecycle status"
+      },
+      "WithdrawalStatus": {
+        "type": "string",
+        "enum": [
+          "AWAITING_EXECUTION",
+          "PENDING",
+          "EXECUTED",
+          "PAYOUT_PENDING",
+          "PAYOUT_COMPLETED",
+          "FAILED"
+        ],
+        "description": "Mural payout lifecycle status"
+      },
+      "Product": {
+        "type": "object",
+        "properties": {
+          "id":          { "type": "string", "example": "cm1abc..." },
+          "name":        { "type": "string", "example": "Wireless Headphones" },
+          "description": { "type": "string", "example": "Premium noise-cancelling headphones" },
+          "priceUsdc":   { "type": "number", "format": "float", "example": 49.99 },
+          "imageUrl":    { "type": "string", "nullable": true, "example": null }
+        }
+      },
+      "OrderItem": {
+        "type": "object",
+        "properties": {
+          "productId":   { "type": "string" },
+          "productName": { "type": "string" },
+          "quantity":    { "type": "integer", "minimum": 1 },
+          "unitPrice":   { "type": "number", "format": "float" },
+          "subtotal":    { "type": "number", "format": "float" }
+        }
+      },
+      "PaymentSummary": {
+        "type": "object",
+        "nullable": true,
+        "description": "Populated once a matching USDC deposit has been detected",
+        "properties": {
+          "txHash":         { "type": "string", "nullable": true, "description": "On-chain transaction hash" },
+          "amountReceived": { "type": "number", "format": "float", "description": "USDC amount received" },
+          "receivedAt":     { "type": "string", "format": "date-time" }
+        }
+      },
+      "WithdrawalSummary": {
+        "type": "object",
+        "nullable": true,
+        "description": "Populated once the USDC→COP withdrawal has been initiated",
+        "properties": {
+          "status":       { "$ref": "#/components/schemas/WithdrawalStatus" },
+          "usdcAmount":   { "type": "number", "format": "float" },
+          "copAmount":    { "type": "number", "format": "float", "description": "Estimated COP amount at time of payout creation" },
+          "exchangeRate": { "type": "number", "format": "float", "description": "USDC/COP rate at time of payout creation" }
+        }
+      },
+      "CreateOrderRequest": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "customerName": {
+            "type": "string",
+            "description": "Optional display name for the customer",
+            "example": "Alice"
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["productId", "quantity"],
+              "properties": {
+                "productId": { "type": "string", "example": "cm1abc..." },
+                "quantity":  { "type": "integer", "minimum": 1, "example": 2 }
+              }
+            }
+          }
+        }
+      },
+      "CreateOrderResponse": {
+        "type": "object",
+        "properties": {
+          "orderId":       { "type": "string", "example": "cm1xyz..." },
+          "customerName":  { "type": "string", "nullable": true },
+          "walletAddress": { "type": "string", "description": "Merchant USDC wallet address the customer must send to", "example": "0xABCD..." },
+          "chargedAmount": { "type": "number", "format": "float", "description": "Exact USDC amount the customer must send", "example": 49.99 },
+          "baseTotal":     { "type": "number", "format": "float", "description": "Cart total before the uniqueness offset is applied", "example": 49.99 },
+          "currency":      { "type": "string", "example": "USDC" },
+          "blockchain":    { "type": "string", "example": "Polygon (Amoy testnet in sandbox)" },
+          "expiresAt":     { "type": "string", "format": "date-time", "description": "Payment window closes at this time (30 minutes from creation)" },
+          "status":        { "$ref": "#/components/schemas/OrderStatus" },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderItem" }
+          },
+          "instructions":  { "type": "string", "description": "Human-readable payment instruction", "example": "Please send exactly 49.99 USDC to 0xABCD... on the Polygon network within 30 minutes." }
+        }
+      },
+      "OrderStatusResponse": {
+        "type": "object",
+        "properties": {
+          "orderId":       { "type": "string" },
+          "customerName":  { "type": "string", "nullable": true },
+          "status":        { "$ref": "#/components/schemas/OrderStatus" },
+          "walletAddress": { "type": "string" },
+          "chargedAmount": { "type": "number", "format": "float" },
+          "baseTotal":     { "type": "number", "format": "float" },
+          "currency":      { "type": "string", "example": "USDC" },
+          "expiresAt":     { "type": "string", "format": "date-time" },
+          "createdAt":     { "type": "string", "format": "date-time" },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderItem" }
+          },
+          "payment":    { "$ref": "#/components/schemas/PaymentSummary" },
+          "withdrawal": { "$ref": "#/components/schemas/WithdrawalSummary" }
+        }
+      },
+      "MerchantOrderSummary": {
+        "type": "object",
+        "description": "Condensed order row used in the merchant list view",
+        "properties": {
+          "orderId":            { "type": "string" },
+          "customerName":       { "type": "string", "nullable": true },
+          "status":             { "$ref": "#/components/schemas/OrderStatus" },
+          "chargedAmount":      { "type": "number", "format": "float" },
+          "baseTotal":          { "type": "number", "format": "float" },
+          "createdAt":          { "type": "string", "format": "date-time" },
+          "expiresAt":          { "type": "string", "format": "date-time" },
+          "paymentReceived":    { "type": "boolean" },
+          "paymentAmount":      { "type": "number", "format": "float", "nullable": true },
+          "paymentReceivedAt":  { "type": "string", "format": "date-time", "nullable": true },
+          "withdrawalStatus":   { "allOf": [{ "$ref": "#/components/schemas/WithdrawalStatus" }], "nullable": true },
+          "copAmount":          { "type": "number", "format": "float", "nullable": true }
+        }
+      },
+      "MerchantOrderListResponse": {
+        "type": "object",
+        "properties": {
+          "orders": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/MerchantOrderSummary" }
+          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" }
+        }
+      },
+      "MerchantPaymentDetail": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "muralTxId":      { "type": "string", "description": "Mural transaction ID" },
+          "txHash":         { "type": "string", "nullable": true, "description": "On-chain transaction hash" },
+          "amountReceived": { "type": "number", "format": "float" },
+          "receivedAt":     { "type": "string", "format": "date-time" }
+        }
+      },
+      "MerchantWithdrawalDetail": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "muralPayoutId": { "type": "string", "description": "Mural payout request ID" },
+          "status":        { "$ref": "#/components/schemas/WithdrawalStatus" },
+          "usdcAmount":    { "type": "number", "format": "float" },
+          "copAmount":     { "type": "number", "format": "float" },
+          "exchangeRate":  { "type": "number", "format": "float" },
+          "createdAt":     { "type": "string", "format": "date-time" },
+          "updatedAt":     { "type": "string", "format": "date-time" }
+        }
+      },
+      "MerchantOrderDetailResponse": {
+        "type": "object",
+        "properties": {
+          "orderId":       { "type": "string" },
+          "customerName":  { "type": "string", "nullable": true },
+          "status":        { "$ref": "#/components/schemas/OrderStatus" },
+          "walletAddress": { "type": "string" },
+          "chargedAmount": { "type": "number", "format": "float" },
+          "baseTotal":     { "type": "number", "format": "float" },
+          "createdAt":     { "type": "string", "format": "date-time" },
+          "expiresAt":     { "type": "string", "format": "date-time" },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderItem" }
+          },
+          "payment":    { "$ref": "#/components/schemas/MerchantPaymentDetail" },
+          "withdrawal": { "$ref": "#/components/schemas/MerchantWithdrawalDetail" }
+        }
+      },
+      "WithdrawalRow": {
+        "type": "object",
+        "properties": {
+          "withdrawalId":  { "type": "string" },
+          "orderId":       { "type": "string" },
+          "muralPayoutId": { "type": "string" },
+          "status":        { "$ref": "#/components/schemas/WithdrawalStatus" },
+          "usdcAmount":    { "type": "number", "format": "float" },
+          "copAmount":     { "type": "number", "format": "float" },
+          "exchangeRate":  { "type": "number", "format": "float" },
+          "createdAt":     { "type": "string", "format": "date-time" },
+          "updatedAt":     { "type": "string", "format": "date-time" },
+          "orderStatus":   { "$ref": "#/components/schemas/OrderStatus" }
+        }
+      },
+      "WithdrawalListResponse": {
+        "type": "object",
+        "properties": {
+          "withdrawals": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/WithdrawalRow" }
+          },
+          "pagination": { "$ref": "#/components/schemas/Pagination" }
+        }
+      },
+      "WithdrawalDetailResponse": {
+        "type": "object",
+        "properties": {
+          "withdrawalId":  { "type": "string" },
+          "orderId":       { "type": "string" },
+          "muralPayoutId": { "type": "string" },
+          "status":        { "$ref": "#/components/schemas/WithdrawalStatus" },
+          "usdcAmount":    { "type": "number", "format": "float" },
+          "copAmount":     { "type": "number", "format": "float" },
+          "exchangeRate":  { "type": "number", "format": "float" },
+          "createdAt":     { "type": "string", "format": "date-time" },
+          "updatedAt":     { "type": "string", "format": "date-time" },
+          "order": {
+            "type": "object",
+            "properties": {
+              "status":        { "$ref": "#/components/schemas/OrderStatus" },
+              "chargedAmount": { "type": "number", "format": "float" },
+              "customerName":  { "type": "string", "nullable": true }
+            }
+          }
+        }
+      },
+      "MuralWebhookTokenAmount": {
+        "type": "object",
+        "properties": {
+          "blockchain":            { "type": "string", "example": "polygon" },
+          "tokenAmount":           { "type": "number", "format": "float", "example": 49.99 },
+          "tokenSymbol":           { "type": "string", "example": "USDC" },
+          "tokenContractAddress":  { "type": "string", "example": "0x3c499c..." }
+        }
+      },
+      "MuralWebhookTransactionDetails": {
+        "type": "object",
+        "properties": {
+          "blockchain":               { "type": "string", "example": "polygon" },
+          "transactionDate":          { "type": "string", "format": "date-time" },
+          "transactionHash":          { "type": "string", "example": "0xdeadbeef..." },
+          "sourceWalletAddress":      { "type": "string" },
+          "destinationWalletAddress": { "type": "string" }
+        }
+      },
+      "MuralAccountCreditedPayload": {
+        "type": "object",
+        "properties": {
+          "type":                 { "type": "string", "enum": ["account_credited"] },
+          "accountId":            { "type": "string" },
+          "organizationId":       { "type": "string" },
+          "transactionId":        { "type": "string" },
+          "accountWalletAddress": { "type": "string" },
+          "tokenAmount":          { "$ref": "#/components/schemas/MuralWebhookTokenAmount" },
+          "transactionDetails":   { "$ref": "#/components/schemas/MuralWebhookTransactionDetails" }
+        }
+      },
+      "MuralWebhookEvent": {
+        "type": "object",
+        "required": ["type", "payload"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["mural_account_balance_activity"],
+            "description": "Top-level event type from Mural Pay"
+          },
+          "payload": { "$ref": "#/components/schemas/MuralAccountCreditedPayload" }
+        }
+      }
+    }
+  }
+}
